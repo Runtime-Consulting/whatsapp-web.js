@@ -139,6 +139,22 @@ class Client extends EventEmitter {
 
             const needAuthHandle = await this.pupPage.waitForFunction(
                 () => {
+                    // Perfil sem sessão pode cair em /login/ (302 do servidor,
+                    // sorteado e fixado pelo cookie wa_ul). Essa rota é um app
+                    // de login à parte: nunca inicializa o WAWebSocketModel,
+                    // mas tem o Conn.ref e as mesmas chaves do QR da raiz.
+                    // Com sessão registrada a própria página volta para /, e
+                    // o framenavigated reinjeta lá.
+                    if (window.location.pathname.startsWith('/login')) {
+                        if (!window.require?.('WAWebConnModel')?.Conn?.ref) {
+                            return false;
+                        }
+                        return {
+                            need: true,
+                            state: 'LOGIN_PAGE',
+                            loginPage: true,
+                        };
+                    }
                     const state =
                         window.require?.('WAWebSocketModel')?.Socket?.state;
                     if (
@@ -154,9 +170,12 @@ class Client extends EventEmitter {
                         state,
                     };
                 },
-                { timeout: authTimeout },
+                // signal: um inject novo (framenavigated) cancela esta espera
+                // em vez de deixar duas correndo na página nova.
+                { timeout: authTimeout, signal: abort.signal },
             );
             const needAuthentication = await needAuthHandle.jsonValue();
+            const loginPage = needAuthentication.loginPage === true;
 
             if (needAuthentication.need) {
                 const { failed, failureEventPayload, restart } =
@@ -217,7 +236,7 @@ class Client extends EventEmitter {
                         },
                     );
 
-                    await this.pupPage.evaluate(async () => {
+                    await this.pupPage.evaluate(async (loginPage) => {
                         const registrationInfo = await window
                             .require('WAWebSignalStoreApi')
                             .waSignalStore.getRegistrationInfo();
@@ -259,6 +278,24 @@ class Client extends EventEmitter {
                             .require('WAWebConnModel')
                             .Conn.on('change:ref', onRefChange); // future QR changes
 
+                        if (loginPage) {
+                            // /login/ não tem Socket nem Cmd.refreshQR: o
+                            // estado do socket chega pelo BackendEventBus, com
+                            // os mesmos nomes da raiz. Em UNPAIRED_IDLE o QR
+                            // expirou e a página só mostra "recarregar QR";
+                            // refaz como o botão faz. Depois do pareamento a
+                            // página navega para / e o listener morre junto.
+                            const BackendEventBus = window.require(
+                                'WAWebBackendEventBus',
+                            ).BackendEventBus;
+                            BackendEventBus.onSetSocketState((state) => {
+                                if (state === 'UNPAIRED_IDLE') {
+                                    BackendEventBus.triggerRefreshQR();
+                                }
+                            });
+                            return;
+                        }
+
                         // Remove QR listener once authentication succeeds
                         window
                             .require('WAWebSocketModel')
@@ -267,7 +304,7 @@ class Client extends EventEmitter {
                                     .require('WAWebConnModel')
                                     .Conn.off('change:ref', onRefChange);
                             });
-                    });
+                    }, loginPage);
                 }
             }
 
@@ -316,24 +353,30 @@ class Client extends EventEmitter {
                 },
             );
             await this.pupPage.evaluate(() => {
-                const Socket = window.require('WAWebSocketModel').Socket;
+                // null em /login/: lá só valem os listeners do Cmd
+                const Socket = window.require('WAWebSocketModel')?.Socket;
                 const Cmd = window.require('WAWebCmd').Cmd;
 
+                const socketListeners = !Socket
+                    ? []
+                    : [
+                          [
+                              Socket,
+                              'change:state',
+                              (_AppState, state) => {
+                                  window.onAuthAppStateChangedEvent(state);
+                              },
+                          ],
+                          [
+                              Socket,
+                              'change:hasSynced',
+                              () => {
+                                  window.onAppStateHasSyncedEvent();
+                              },
+                          ],
+                      ];
                 const listeners = [
-                    [
-                        Socket,
-                        'change:state',
-                        (_AppState, state) => {
-                            window.onAuthAppStateChangedEvent(state);
-                        },
-                    ],
-                    [
-                        Socket,
-                        'change:hasSynced',
-                        () => {
-                            window.onAppStateHasSyncedEvent();
-                        },
-                    ],
+                    ...socketListeners,
                     [
                         Cmd,
                         'offline_progress_update_from_bridge',
@@ -377,7 +420,7 @@ class Client extends EventEmitter {
                 // If hasSynced is already true, Backbone won't fire change:hasSynced (no transition).
                 // If hasSynced is false, the listener above will catch the future transition.
                 const storeInjected = window.__wwebjsAttached === true;
-                if (Socket.hasSynced === true && !storeInjected) {
+                if (Socket?.hasSynced === true && !storeInjected) {
                     window.onAppStateHasSyncedEvent();
                 }
             });
@@ -2363,7 +2406,8 @@ class Client extends EventEmitter {
      */
     async getState() {
         return await this.pupPage.evaluate(() => {
-            return window.require('WAWebSocketModel').Socket.state ?? null;
+            // /login/ não inicializa o WAWebSocketModel (require dá null)
+            return window.require('WAWebSocketModel')?.Socket?.state ?? null;
         });
     }
 
