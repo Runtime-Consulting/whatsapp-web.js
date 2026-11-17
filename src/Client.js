@@ -318,7 +318,17 @@ class Client extends EventEmitter {
                     ) {
                         // refresh qr code
                         await this.pupPage.evaluate(() => {
-                            window.require('WAWebCmd').Cmd.refreshQR();
+                            // Cmd.refreshQR sumiu do WA Web (2.3000.10549x);
+                            // fica para versão antiga pinada. O botão
+                            // "recarregar QR" da página usa o BackendEventBus.
+                            const Cmd = window.require('WAWebCmd').Cmd;
+                            if (typeof Cmd.refreshQR === 'function') {
+                                Cmd.refreshQR();
+                                return;
+                            }
+                            window
+                                .require('WAWebBackendEventBus')
+                                .BackendEventBus.triggerRefreshQR();
                         });
                     }
                 },
