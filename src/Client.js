@@ -37,6 +37,14 @@ const {
 const NoAuth = require('./authStrategies/NoAuth');
 const { exposeFunctionIfAbsent } = require('./util/Puppeteer');
 
+// Intervalo (ms) das esperas do inject(). O padrão do Puppeteer (raf) só
+// reavalia a condição no requestAnimationFrame, que para (0 fps) com a aba em
+// segundo plano: o Chrome do perfil reaberto restaura as abas da sessão
+// anterior e a pages()[0] fica hidden. Com raf a espera só resolve se a
+// condição já for verdadeira na 1ª avaliação, e o boot cai em "auth timeout"
+// sem QR. setInterval continua rodando com a aba hidden.
+const INJECT_POLLING_MS = 500;
+
 /**
  * Starting point for interacting with the WhatsApp Web API
  * @extends {EventEmitter}
@@ -123,6 +131,7 @@ class Client extends EventEmitter {
             await this.pupPage
                 .waitForFunction('window.Debug?.VERSION != undefined', {
                     timeout: authTimeout,
+                    polling: INJECT_POLLING_MS,
                     signal: abort.signal,
                 })
                 .catch((err) => {
@@ -172,7 +181,11 @@ class Client extends EventEmitter {
                 },
                 // signal: um inject novo (framenavigated) cancela esta espera
                 // em vez de deixar duas correndo na página nova.
-                { timeout: authTimeout, signal: abort.signal },
+                {
+                    timeout: authTimeout,
+                    polling: INJECT_POLLING_MS,
+                    signal: abort.signal,
+                },
             );
             const needAuthentication = await needAuthHandle.jsonValue();
             const loginPage = needAuthentication.loginPage === true;
