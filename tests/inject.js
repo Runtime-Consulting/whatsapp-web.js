@@ -123,12 +123,28 @@ function setup(fake) {
         onAuthenticationNeeded: async () => ({ failed: false }),
     };
     const qrs = [];
-    client.on('qr', (qr) => qrs.push(qr));
-    return { client, calls, qrs };
+    const qrInfos = [];
+    client.on('qr', (qr, info) => {
+        qrs.push(qr);
+        qrInfos.push(info);
+    });
+    return { client, calls, qrs, qrInfos };
 }
 
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
 describe('Client.inject()', function () {
+    let warn;
+    let warnings;
+
+    beforeEach(function () {
+        warn = console.warn;
+        warnings = [];
+        console.warn = (...a) => warnings.push(a.join(' '));
+    });
+
     afterEach(function () {
+        console.warn = warn;
         delete globalThis.window;
     });
 
@@ -143,5 +159,94 @@ describe('Client.inject()', function () {
             expect(opts.polling).to.be.within(100, 1000);
             expect(opts.signal).to.be.an.instanceOf(AbortSignal);
         }
+    });
+
+    it('raiz: não acumula change:ref nem reemite o mesmo QR', async function () {
+        const fake = fakeWindow();
+        const { client, qrs } = setup(fake);
+        await client.inject();
+        const hasSynced = fake.Socket.count('change:hasSynced');
+        await client.inject();
+        await client.inject();
+
+        expect(fake.Conn.count('change:ref')).to.equal(1);
+        expect(fake.Socket.count('change:hasSynced')).to.equal(hasSynced);
+        expect(qrs).to.have.length(1);
+        expect(qrs[0]).to.equal('ref-1,b64(noise),b64(identity),adv,Chrome');
+
+        fake.Conn.trigger('change:ref', 'ref-2');
+        expect(qrs).to.have.length(2);
+        expect(qrs[1].split(',')[0]).to.equal('ref-2');
+
+        // autenticou: o listener de QR sai
+        fake.Socket.trigger('change:hasSynced');
+        expect(fake.Conn.count('change:ref')).to.equal(0);
+    });
+
+    it('/login/: um onSetSocketState por documento, refresh do QR uma vez', async function () {
+        const fake = fakeWindow({ path: '/login/' });
+        const { client, qrs } = setup(fake);
+        await client.inject();
+        await client.inject();
+
+        expect(fake.bus.hooks).to.have.length(1);
+        expect(fake.Conn.count('change:ref')).to.equal(1);
+        expect(qrs).to.have.length(1);
+
+        fake.bus.hooks.forEach((fn) => fn('UNPAIRED_IDLE'));
+        expect(fake.bus.refreshes).to.equal(1);
+        fake.Conn.trigger('change:ref', 'ref-2');
+        expect(qrs).to.have.length(2);
+        expect(warnings).to.deep.equal([]);
+    });
+
+    it('evento qr diz se veio da /login/ (lá o QR não prova perfil sem pareamento)', async function () {
+        const root = setup(fakeWindow());
+        await root.client.inject();
+        expect(root.qrInfos).to.deep.equal([{ loginPage: false }]);
+
+        const login = setup(fakeWindow({ path: '/login/' }));
+        await login.client.inject();
+        expect(login.qrInfos).to.deep.equal([{ loginPage: true }]);
+    });
+
+    it('/login/ sem BackendEventBus: emite o QR, avisa e não derruba o inject', async function () {
+        const fake = fakeWindow({ path: '/login/', backendEventBus: false });
+        const { client, qrs } = setup(fake);
+        await client.inject();
+
+        expect(qrs).to.have.length(1);
+        expect(fake.Conn.count('change:ref')).to.equal(1);
+        expect(warnings.join('\n')).to.match(/will not be refreshed/);
+    });
+
+    it('raiz: QR expirado sem Cmd.refreshQR usa o triggerRefreshQR', async function () {
+        const fake = fakeWindow();
+        const { client } = setup(fake);
+        await client.inject();
+
+        fake.Socket.trigger('change:state', 'UNPAIRED_IDLE');
+        await tick();
+        expect(fake.bus.refreshes).to.equal(1);
+
+        let cmdRefreshes = 0;
+        fake.Cmd.refreshQR = () => {
+            cmdRefreshes += 1;
+        };
+        fake.Socket.trigger('change:state', 'UNPAIRED_IDLE');
+        await tick();
+        expect(cmdRefreshes).to.equal(1);
+        expect(fake.bus.refreshes).to.equal(1);
+    });
+
+    it('inject superado por um mais novo para em silêncio, sem registrar em dobro', async function () {
+        const fake = fakeWindow();
+        const { client, qrs } = setup(fake);
+        const first = client.inject();
+        const second = client.inject();
+        await Promise.all([first, second]);
+
+        expect(fake.Conn.count('change:ref')).to.equal(1);
+        expect(qrs).to.have.length(1);
     });
 });

@@ -125,6 +125,12 @@ class Client extends EventEmitter {
         if (this._injectAbort) this._injectAbort.abort();
         const abort = new AbortController();
         this._injectAbort = abort;
+        // Um inject mais novo (framenavigated) assume a página: este para no
+        // passo seguinte (o catch devolve em silêncio) em vez de registrar QR
+        // e listeners em paralelo com ele.
+        const stopIfSuperseded = () => {
+            if (abort.signal.aborted) throw abort.signal.reason;
+        };
 
         try {
             const authTimeout = this.options.authTimeoutMs || 30000;
@@ -145,6 +151,7 @@ class Client extends EventEmitter {
             );
             const pairWithPhoneNumber = this.options.pairWithPhoneNumber;
             const version = await this.getWWebVersion();
+            stopIfSuperseded();
 
             const needAuthHandle = await this.pupPage.waitForFunction(
                 () => {
@@ -188,11 +195,13 @@ class Client extends EventEmitter {
                 },
             );
             const needAuthentication = await needAuthHandle.jsonValue();
+            stopIfSuperseded();
             const loginPage = needAuthentication.loginPage === true;
 
             if (needAuthentication.need) {
                 const { failed, failureEventPayload, restart } =
                     await this.authStrategy.onAuthenticationNeeded();
+                stopIfSuperseded();
 
                 if (failed) {
                     /**
@@ -229,13 +238,20 @@ class Client extends EventEmitter {
                     await exposeFunctionIfAbsent(
                         this.pupPage,
                         'onQRChangedEvent',
-                        async (qr) => {
+                        async (qr, info) => {
                             /**
                              * Emitted when a QR code is received
                              * @event Client#qr
                              * @param {string} qr QR Code
+                             * @param {object} info where the QR came from
+                             * @param {boolean} info.loginPage true when WA Web
+                             * served the separate /login/ page instead of the
+                             * root. There a QR does not prove that the profile
+                             * was never paired.
                              */
-                            this.emit(Events.QR_RECEIVED, qr);
+                            this.emit(Events.QR_RECEIVED, qr, {
+                                loginPage: info?.loginPage === true,
+                            });
                             if (this.options.qrMaxRetries > 0) {
                                 qrRetries++;
                                 if (qrRetries > this.options.qrMaxRetries) {
@@ -249,75 +265,150 @@ class Client extends EventEmitter {
                         },
                     );
 
-                    await this.pupPage.evaluate(async (loginPage) => {
-                        const registrationInfo = await window
-                            .require('WAWebSignalStoreApi')
-                            .waSignalStore.getRegistrationInfo();
-                        const noiseKeyPair = await window
-                            .require('WAWebUserPrefsInfoStore')
-                            .waNoiseInfo.get();
-                        const staticKeyB64 = window
-                            .require('WABase64')
-                            .encodeB64(noiseKeyPair.staticKeyPair.pubKey);
-                        const identityKeyB64 = window
-                            .require('WABase64')
-                            .encodeB64(registrationInfo.identityKeyPair.pubKey);
-                        const advSecretKey = await window
-                            .require('WAWebUserPrefsMultiDevice')
-                            .getADVSecretKey();
-                        const platform = window.require(
-                            'WAWebCompanionRegClientUtils',
-                        ).DEVICE_PLATFORM;
-                        const getQR = (ref) =>
-                            ref +
-                            ',' +
-                            staticKeyB64 +
-                            ',' +
-                            identityKeyB64 +
-                            ',' +
-                            advSecretKey +
-                            ',' +
-                            platform;
+                    stopIfSuperseded();
 
-                        const onRefChange = (_, ref) => {
-                            if (ref == null) return;
-                            window.onQRChangedEvent(getQR(ref));
-                        };
+                    const qrSetup = await this.pupPage.evaluate(
+                        async (loginPage) => {
+                            const Conn = window.require('WAWebConnModel').Conn;
+                            const registrationInfo = await window
+                                .require('WAWebSignalStoreApi')
+                                .waSignalStore.getRegistrationInfo();
+                            const noiseKeyPair = await window
+                                .require('WAWebUserPrefsInfoStore')
+                                .waNoiseInfo.get();
+                            const staticKeyB64 = window
+                                .require('WABase64')
+                                .encodeB64(noiseKeyPair.staticKeyPair.pubKey);
+                            const identityKeyB64 = window
+                                .require('WABase64')
+                                .encodeB64(
+                                    registrationInfo.identityKeyPair.pubKey,
+                                );
+                            const advSecretKey = await window
+                                .require('WAWebUserPrefsMultiDevice')
+                                .getADVSecretKey();
+                            const platform = window.require(
+                                'WAWebCompanionRegClientUtils',
+                            ).DEVICE_PLATFORM;
+                            const getQR = (ref) =>
+                                ref +
+                                ',' +
+                                staticKeyB64 +
+                                ',' +
+                                identityKeyB64 +
+                                ',' +
+                                advSecretKey +
+                                ',' +
+                                platform;
 
-                        window.onQRChangedEvent(
-                            getQR(window.require('WAWebConnModel').Conn.ref),
-                        ); // initial qr
-                        window
-                            .require('WAWebConnModel')
-                            .Conn.on('change:ref', onRefChange); // future QR changes
-
-                        if (loginPage) {
-                            // /login/ não tem Socket nem Cmd.refreshQR: o
-                            // estado do socket chega pelo BackendEventBus, com
-                            // os mesmos nomes da raiz. Em UNPAIRED_IDLE o QR
-                            // expirou e a página só mostra "recarregar QR";
-                            // refaz como o botão faz. Depois do pareamento a
-                            // página navega para / e o listener morre junto.
-                            const BackendEventBus = window.require(
-                                'WAWebBackendEventBus',
-                            ).BackendEventBus;
-                            BackendEventBus.onSetSocketState((state) => {
-                                if (state === 'UNPAIRED_IDLE') {
-                                    BackendEventBus.triggerRefreshQR();
+                            // Um conjunto de listeners de QR por documento.
+                            // O framenavigated dispara também em navegação
+                            // dentro do documento (replaceState do WA Web na
+                            // fase de QR) e o inject() roda de novo na mesma
+                            // página: sem isto cada re-inject somava um
+                            // change:ref (QR emitido em dobro) e, na /login/,
+                            // um onSetSocketState (refresh do QR em dobro).
+                            const prev = window.__wwebjsQrListeners;
+                            if (prev) {
+                                Conn.off('change:ref', prev.onRefChange);
+                                if (prev.Socket) {
+                                    prev.Socket.off(
+                                        'change:hasSynced',
+                                        prev.onHasSynced,
+                                    );
                                 }
-                            });
-                            return;
-                        }
+                            }
 
-                        // Remove QR listener once authentication succeeds
-                        window
-                            .require('WAWebSocketModel')
-                            .Socket.on('change:hasSynced', () => {
-                                window
-                                    .require('WAWebConnModel')
-                                    .Conn.off('change:ref', onRefChange);
-                            });
-                    }, loginPage);
+                            // O re-inject não reemite o QR que já saiu: quem
+                            // escuta 'qr' receberia o mesmo QR de novo (e ele
+                            // contaria no qrMaxRetries).
+                            const emitQR = (ref) => {
+                                if (ref == null) return;
+                                const qr = getQR(ref);
+                                if (window.__wwebjsLastQR === qr) return;
+                                window.__wwebjsLastQR = qr;
+                                // A rota vai junto: na /login/ o QR não prova
+                                // que o perfil nunca pareou (perfil pareado
+                                // que caia lá e não consiga voltar para / pode
+                                // mostrar QR; não testado com celular).
+                                window.onQRChangedEvent(qr, {
+                                    loginPage:
+                                        window.location.pathname.startsWith(
+                                            '/login',
+                                        ),
+                                });
+                            };
+                            const onRefChange = (_, ref) => emitQR(ref);
+                            const listeners = {
+                                onRefChange,
+                                Socket: null,
+                                onHasSynced: null,
+                            };
+                            window.__wwebjsQrListeners = listeners;
+
+                            emitQR(Conn.ref); // initial qr
+                            // future QR changes
+                            Conn.on('change:ref', onRefChange);
+
+                            if (loginPage) {
+                                // /login/ não tem Socket nem Cmd.refreshQR: o
+                                // estado do socket chega pelo BackendEventBus,
+                                // com os mesmos nomes da raiz. Em UNPAIRED_IDLE
+                                // o QR expirou e a página só mostra "recarregar
+                                // QR"; refaz como o botão faz. Depois do
+                                // pareamento a página navega para / e o
+                                // listener morre junto. Liga uma vez por
+                                // documento (o callback não depende do inject).
+                                // Sem o módulo ou os métodos segue sem o
+                                // refresh, em vez de derrubar o inject depois de
+                                // já ter emitido o 1º QR.
+                                if (window.__wwebjsLoginRefreshHooked) {
+                                    return { refreshHook: true };
+                                }
+                                let BackendEventBus = null;
+                                try {
+                                    BackendEventBus = window.require?.(
+                                        'WAWebBackendEventBus',
+                                    )?.BackendEventBus;
+                                } catch (ignoredError) {
+                                    BackendEventBus = null;
+                                }
+                                if (
+                                    typeof BackendEventBus?.onSetSocketState !==
+                                        'function' ||
+                                    typeof BackendEventBus?.triggerRefreshQR !==
+                                        'function'
+                                ) {
+                                    return { refreshHook: false };
+                                }
+                                BackendEventBus.onSetSocketState((state) => {
+                                    if (state === 'UNPAIRED_IDLE') {
+                                        BackendEventBus.triggerRefreshQR?.();
+                                    }
+                                });
+                                window.__wwebjsLoginRefreshHooked = true;
+                                return { refreshHook: true };
+                            }
+
+                            // Remove QR listener once authentication succeeds
+                            const Socket =
+                                window.require('WAWebSocketModel').Socket;
+                            const onHasSynced = () => {
+                                Conn.off('change:ref', onRefChange);
+                            };
+                            Socket.on('change:hasSynced', onHasSynced);
+                            listeners.Socket = Socket;
+                            listeners.onHasSynced = onHasSynced;
+                            return { refreshHook: true };
+                        },
+                        loginPage,
+                    );
+                    if (qrSetup && qrSetup.refreshHook === false) {
+                        console.warn(
+                            '[wwebjs] login page without BackendEventBus.onSetSocketState/triggerRefreshQR: the QR will not be refreshed after it expires',
+                        );
+                    }
+                    stopIfSuperseded();
                 }
             }
 
@@ -330,19 +421,32 @@ class Client extends EventEmitter {
                         !pairWithPhoneNumber.phoneNumber
                     ) {
                         // refresh qr code
-                        await this.pupPage.evaluate(() => {
+                        const refreshed = await this.pupPage.evaluate(() => {
                             // Cmd.refreshQR sumiu do WA Web (2.3000.10549x);
                             // fica para versão antiga pinada. O botão
                             // "recarregar QR" da página usa o BackendEventBus.
-                            const Cmd = window.require('WAWebCmd').Cmd;
-                            if (typeof Cmd.refreshQR === 'function') {
+                            const Cmd = window.require('WAWebCmd')?.Cmd;
+                            if (typeof Cmd?.refreshQR === 'function') {
                                 Cmd.refreshQR();
-                                return;
+                                return true;
                             }
-                            window
-                                .require('WAWebBackendEventBus')
-                                .BackendEventBus.triggerRefreshQR();
+                            const BackendEventBus = window.require(
+                                'WAWebBackendEventBus',
+                            )?.BackendEventBus;
+                            if (
+                                typeof BackendEventBus?.triggerRefreshQR ===
+                                'function'
+                            ) {
+                                BackendEventBus.triggerRefreshQR();
+                                return true;
+                            }
+                            return false;
                         });
+                        if (!refreshed) {
+                            console.warn(
+                                '[wwebjs] QR expired and neither Cmd.refreshQR nor BackendEventBus.triggerRefreshQR exists: the QR will not be refreshed',
+                            );
+                        }
                     }
                 },
             );
@@ -375,6 +479,7 @@ class Client extends EventEmitter {
                         .catch((_) => _);
                 },
             );
+            stopIfSuperseded();
             await this.pupPage.evaluate(() => {
                 // null em /login/: lá só valem os listeners do Cmd
                 const Socket = window.require('WAWebSocketModel')?.Socket;
