@@ -49,6 +49,7 @@ exports.Events = {
     READY: 'ready',
     READY_RETRY: 'ready_retry',
     READY_FAILED: 'ready_failed',
+    INJECT_FAILURE: 'inject_failure',
     CHAT_REMOVED: 'chat_removed',
     CHAT_ARCHIVED: 'chat_archived',
     MESSAGE_RECEIVED: 'message',

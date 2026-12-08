@@ -392,6 +392,15 @@ declare namespace WAWebJS {
         on(event: 'authenticated', listener: () => void): this;
 
         /**
+         * Emitted when the inject() started by a page navigation fails and no
+         * newer navigation took over. It can come before or after ready (WA Web
+         * reloading a live session): the current page is left without QR/auth/
+         * ready handling until the client is restarted. Without any listener
+         * the error is rethrown as an unhandled rejection, as before
+         */
+        on(event: 'inject_failure', listener: (error: Error) => void): this;
+
+        /**
          * Emitted when the battery percentage for the attached device changes
          * @deprecated
          */
@@ -1011,6 +1020,7 @@ declare namespace WAWebJS {
     export enum Events {
         AUTHENTICATED = 'authenticated',
         AUTHENTICATION_FAILURE = 'auth_failure',
+        INJECT_FAILURE = 'inject_failure',
         READY = 'ready',
         CHAT_REMOVED = 'chat_removed',
         CHAT_ARCHIVED = 'chat_archived',

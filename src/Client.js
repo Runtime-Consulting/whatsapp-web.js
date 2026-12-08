@@ -68,6 +68,7 @@ const INJECT_POLLING_MS = 500;
  * @fires Client#qr
  * @fires Client#authenticated
  * @fires Client#auth_failure
+ * @fires Client#inject_failure
  * @fires Client#ready
  * @fires Client#message
  * @fires Client#message_ack
@@ -642,26 +643,107 @@ class Client extends EventEmitter {
 
         this.pupPage.on('framenavigated', async (frame) => {
             if (frame.parentFrame() !== null) return;
+            // Cada navegação do frame principal invalida a falha pendente das
+            // anteriores: o handler da mais nova é que reinjeta.
+            const navSeq = (this._framenavigatedSeq =
+                (this._framenavigatedSeq || 0) + 1);
 
-            const isLogout =
-                frame.url().includes('post_logout=1') || this.lastLoggedOut;
+            try {
+                const isLogout =
+                    frame.url().includes('post_logout=1') || this.lastLoggedOut;
 
-            if (isLogout) {
-                this.emit(Events.DISCONNECTED, 'LOGOUT');
-                await this.authStrategy.logout();
-                await this.authStrategy.beforeBrowserInitialized();
-                await this.authStrategy.afterBrowserInitialized();
-                this.lastLoggedOut = false;
+                if (isLogout) {
+                    this.emit(Events.DISCONNECTED, 'LOGOUT');
+                    await this.authStrategy.logout();
+                    await this.authStrategy.beforeBrowserInitialized();
+                    await this.authStrategy.afterBrowserInitialized();
+                    this.lastLoggedOut = false;
+                }
+
+                const storeAvailable = await this.pupPage.evaluate(() => {
+                    return typeof window.WWebJS !== 'undefined';
+                });
+
+                if (!isLogout && storeAvailable) return;
+
+                await this.inject();
+            } catch (err) {
+                // Listener de evento: a rejeição daqui vira unhandledRejection.
+                // Com listener de inject_failure a falha vai para ele; sem
+                // listener relança o erro original, como antes deste evento
+                // existir: é o sinal que quem usa a lib trata hoje (o
+                // whatsapp/ reinicia em READY e falha o init antes dele).
+                if (await this._reportInjectFailure(err, navSeq)) throw err;
             }
-
-            const storeAvailable = await this.pupPage.evaluate(() => {
-                return typeof window.WWebJS !== 'undefined';
-            });
-
-            if (!isLogout && storeAvailable) return;
-
-            await this.inject();
         });
+    }
+
+    /**
+     * Falha do inject() disparado pelo framenavigated (ou do caminho até
+     * ele). Pode vir antes do ready (Invicta, 08/12/26: o inject novo abortou
+     * o do initialize(), que resolveu sem QR, e o "auth timeout" 120 s depois
+     * virou unhandledRejection com o processo mudo) ou depois dele (o WA Web
+     * recarrega uma sessão no ar e o documento novo fica sem o wwebjs: sem
+     * eventos de mensagem nem de desconexão). Nos dois casos a página atual
+     * ficou sem o tratamento da lib; quem decide a reação é quem a usa.
+     *
+     * Com listener de inject_failure: emite o evento com um Error. Sem
+     * listener: devolve true e o handler relança o erro original (vira
+     * unhandledRejection, como antes deste evento existir), para não tirar
+     * de quem ainda não assina o evento o único sinal que ele tinha.
+     *
+     * Navegação seguida: o erro de contexto destruído chega antes do
+     * framenavigated da navegação que o causou. Por isso espera um pouco
+     * (injectFailureGraceMs, padrão 1 s) e descarta a falha se veio
+     * navegação mais nova (o handler dela assume o inject) ou se o client
+     * foi destruído.
+     *
+     * @param {*} err erro do inject() ("auth timeout" vem como string)
+     * @param {number} navSeq navegação que disparou este inject
+     * @returns {Promise<boolean>} true = ninguém assina inject_failure: o
+     * chamador relança err
+     * @private
+     */
+    async _reportInjectFailure(err, navSeq) {
+        const graceMs =
+            this.options.injectFailureGraceMs >= 0
+                ? this.options.injectFailureGraceMs
+                : 1000;
+        await new Promise((resolve) => setTimeout(resolve, graceMs));
+        if (navSeq !== this._framenavigatedSeq) return false;
+
+        let error;
+        try {
+            error =
+                err instanceof Error
+                    ? err
+                    : new Error(String((err && err.message) || err));
+        } catch (ignoredError) {
+            error = new Error('inject failed');
+        }
+        const unclaimed = this.listenerCount(Events.INJECT_FAILURE) === 0;
+        console.warn(
+            `[wwebjs] ${Events.INJECT_FAILURE}: inject after page navigation failed: ${error.message}${unclaimed ? ' (no listener: rethrown as unhandled rejection)' : ''}`,
+        );
+        if (unclaimed) return true;
+
+        /**
+         * Emitted when the inject() started by a page navigation
+         * (framenavigated) fails and no newer navigation took over. It can
+         * come before ready (boot stuck waiting for WA Web or the QR) or after
+         * it (WA Web reloaded a live session). Either way the current page is
+         * left without the library's QR/auth/ready handling and stops
+         * delivering events until the client is restarted. The inject()
+         * awaited by initialize() does not emit this event: its failure still
+         * rejects initialize(). Without any listener for this event the error
+         * is rethrown from the navigation handler (an unhandled rejection), as
+         * before this event existed.
+         * @event Client#inject_failure
+         * @param {Error} error the inject error ("auth timeout" when
+         * window.Debug.VERSION never showed up)
+         */
+        this.emit(Events.INJECT_FAILURE, error);
+        return false;
     }
 
     /**
@@ -1750,6 +1832,8 @@ class Client extends EventEmitter {
     async destroy() {
         if (this._injectAbort) this._injectAbort.abort();
         this._framenavigatedRegistered = false;
+        // Falha pendente do framenavigated deixa de valer (_reportInjectFailure).
+        this._framenavigatedSeq = (this._framenavigatedSeq || 0) + 1;
 
         const browser = this.pupBrowser;
         const isConnected = browser?.isConnected?.();

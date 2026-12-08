@@ -1,11 +1,12 @@
 /**
- * inject() sem navegador: o Client é real, mas a página é falsa e as funções
- * que o inject() manda para ela rodam aqui mesmo, contra um `window` simulado
- * (módulos do WA Web com on/off/trigger no estilo Backbone). Roda sem sessão
- * do WhatsApp: `npx mocha tests/inject.js`.
+ * inject() e o re-inject do framenavigated, sem navegador: o Client é real,
+ * mas a página é falsa e as funções que o inject() manda para ela rodam aqui
+ * mesmo, contra um `window` simulado (módulos do WA Web com on/off/trigger no
+ * estilo Backbone). Roda sem sessão do WhatsApp: `npx mocha tests/inject.js`.
  */
 const { expect } = require('chai');
 const Client = require('../src/Client');
+const { Events } = require('../src/util/Constants');
 
 class FakeEmitter {
     constructor(props = {}) {
@@ -131,9 +132,36 @@ function setup(fake) {
     return { client, calls, qrs, qrInfos };
 }
 
+/**
+ * Client com o handler de framenavigated registrado na página falsa;
+ * navigate() chama o handler como o Puppeteer faria numa navegação do frame
+ * principal e devolve a promise dele (rejeitada = unhandledRejection lá).
+ * listen=false: ninguém assina inject_failure (o whatsapp/ de hoje).
+ */
+function setupNavigation(fake, { graceMs = 0, listen = true } = {}) {
+    const ctx = setup(fake);
+    const { client } = ctx;
+    client.options.injectFailureGraceMs = graceMs;
+    client.pupBrowser = { isConnected: () => false };
+    client.authStrategy.destroy = async () => {};
+    const handlers = {};
+    client.pupPage.on = (event, fn) => {
+        handlers[event] = fn;
+    };
+    client._registerFramenavigatedHandler();
+    const failures = [];
+    if (listen) client.on(Events.INJECT_FAILURE, (err) => failures.push(err));
+    const navigate = () =>
+        handlers.framenavigated({
+            parentFrame: () => null,
+            url: () => 'https://web.whatsapp.com/',
+        });
+    return { ...ctx, failures, navigate };
+}
+
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-describe('Client.inject()', function () {
+describe('Client.inject() e o re-inject do framenavigated', function () {
     let warn;
     let warnings;
 
@@ -248,5 +276,121 @@ describe('Client.inject()', function () {
 
         expect(fake.Conn.count('change:ref')).to.equal(1);
         expect(qrs).to.have.length(1);
+    });
+
+    describe('handler de framenavigated', function () {
+        it('com listener: inject que falha vira inject_failure com Error, sem rejeição solta (caso Invicta 08/12)', async function () {
+            const fake = fakeWindow();
+            delete fake.win.Debug; // window.Debug.VERSION nunca aparece
+            const { navigate, failures } = setupNavigation(fake);
+            let unhandled = null;
+            const onUnhandled = (reason) => {
+                unhandled = reason;
+            };
+            process.on('unhandledRejection', onUnhandled);
+            try {
+                await navigate();
+                await tick();
+            } finally {
+                process.removeListener('unhandledRejection', onUnhandled);
+            }
+
+            expect(unhandled).to.equal(null);
+            expect(failures).to.have.length(1);
+            expect(failures[0]).to.be.an.instanceOf(Error);
+            expect(failures[0].message).to.equal('auth timeout');
+            expect(warnings.join(' | ')).to.match(
+                /inject_failure: .*auth timeout/,
+            );
+        });
+
+        it('sem listener de inject_failure: relança o erro original, como antes (whatsapp/ de hoje)', async function () {
+            const fake = fakeWindow();
+            delete fake.win.Debug;
+            const { client, navigate } = setupNavigation(fake, {
+                listen: false,
+            });
+            expect(client.listenerCount(Events.INJECT_FAILURE)).to.equal(0);
+
+            let rejected = null;
+            await navigate().catch((reason) => {
+                rejected = reason;
+            });
+            // string, como o waitForFunction do inject() rejeita: o handler
+            // de unhandledRejection do whatsapp/ lê reason.message || reason
+            expect(rejected).to.equal('auth timeout');
+            expect(warnings.join(' | ')).to.match(
+                /inject_failure: .*auth timeout \(no listener: rethrown/,
+            );
+        });
+
+        it('sem listener e com navegação mais nova: a falha superada não relança', async function () {
+            const { client, navigate } = setupNavigation(fakeWindow(), {
+                graceMs: 30,
+                listen: false,
+            });
+            let injects = 0;
+            client.inject = async () => {
+                injects += 1;
+                if (injects === 1) throw 'auth timeout';
+            };
+            const results = await Promise.allSettled([navigate(), navigate()]);
+
+            expect(injects).to.equal(2);
+            expect(results.map((r) => r.status)).to.deep.equal([
+                'fulfilled',
+                'fulfilled',
+            ]);
+            expect(warnings).to.deep.equal([]);
+        });
+
+        it('navegação mais nova durante a espera descarta a falha da anterior', async function () {
+            const { client, navigate, failures } = setupNavigation(
+                fakeWindow(),
+                { graceMs: 30 },
+            );
+            let injects = 0;
+            client.inject = async () => {
+                injects += 1;
+                if (injects === 1) {
+                    throw new Error(
+                        'Execution context was destroyed, most likely because of a navigation.',
+                    );
+                }
+            };
+            await Promise.all([navigate(), navigate()]);
+
+            expect(injects).to.equal(2);
+            expect(failures).to.deep.equal([]);
+        });
+
+        it('destroy() durante a espera descarta a falha', async function () {
+            const { client, navigate, failures } = setupNavigation(
+                fakeWindow(),
+                { graceMs: 30 },
+            );
+            client.inject = async () => {
+                throw 'auth timeout';
+            };
+            const pending = navigate();
+            await client.destroy();
+            await pending;
+
+            expect(failures).to.deep.equal([]);
+        });
+
+        it('store já carregado e sem logout: não reinjeta (como antes)', async function () {
+            const fake = fakeWindow();
+            fake.win.WWebJS = {};
+            const { client, navigate, failures } = setupNavigation(fake);
+            let injects = 0;
+            client.inject = async () => {
+                injects += 1;
+            };
+            await navigate();
+
+            expect(injects).to.equal(0);
+            expect(failures).to.deep.equal([]);
+        });
     });
 });
